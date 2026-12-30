@@ -1,0 +1,281 @@
+---
+title: "old_model_comparision"
+output: html_document
+---
+
+# Load packages
+```{r}
+packages <- c('terra','tidyverse','sf','viridis','patchwork','rje','lme4','glmmTMB','car','DHARMa','broom.mixed','ggstats')
+
+```
+
+# Set directories
+```{r}
+#Dir<-"D:/Dissertation/02_ch_flood_risk_detection/Data/"
+Dir<-"R:/Emily F/Dissertation/02_ch_flood_risk_detection/Data"
+```
+
+
+# Statistical Analysis
+```{r}
+
+
+# format the data for stats analyses
+nest_modeling<-nests_bands_fates%>%
+  filter(flooded_prop<=1)%>%
+  group_by(nest_id)%>%
+  summarise(across(c(Blue:SWIR2,water,NDWI:TCWet), list(mean=mean, var=var, min=min, max=max)),
+            across(c(flooded_prop,flooded_fate,flooded_cont,maxeggs,site,cell,year), first))%>%
+  ungroup()%>%
+  mutate(cell_year=paste(cell,year,sep="."))
+
+#write.csv(nest_modeling,paste0(outDir,"CT_nests_flood_index.csv"),row.names=F)
+```
+
+## Test for statistically significant differences between mean and variance in SR time series for binary nest responses.
+
+Since nest locations are not independent, they share values from the pixel they fall within, we need to account for this pseudo replication. The pixel itself is an observation and nest information needs to be summarized within it.
+```{r}
+#summarize at the pixel level to address replicates
+cell_modeling<-nest_modeling%>%
+  group_by(cell)%>%
+  summarise(across(c(Blue_mean:TCWet_max), mean),
+            n_success=sum(flooded_fate),
+            n=n(),
+            flooded_fate=case_when(
+              n_success==n~1,
+              n_success==0~0,
+              n_success!=0&n_success!=n~NA))%>%
+  ungroup()%>%
+  filter(!is.na(flooded_fate))%>%
+  select(-water_min)
+
+# Are the variances between successful/unsuccessful nests sig different?
+  # compare whether the mean variance of successful nests is lower than mean variance of unsuccessful/flooded nests
+results_list1<-list()
+comparison_list<-c("mean","var","max","min")
+
+
+
+for(j in 1:length(comparison_list)){
+n_results<-length(cell_modeling%>%select(ends_with(comparison_list[j])))  
+results1<-data.frame(Variable=rep(NA,n_results),Type=rep(NA,n_results),Difference=rep(NA,n_results), p.Value=rep(NA,n_results))
+  # use a two sample t-test because our treatment (success/not success) is independent across samples (you cant have both at one nest)
+    #check if normally distributed
+      #if any > than 0.05, normal. If any not normal, apply levenes test of equal variance.
+if(any(unlist(apply(cell_modeling%>%select(ends_with(comparison_list[j])), 2, function(x) shapiro.test(x)$p.value))<0.05)){
+        # levenes test p value less than 0.05 means the variances are different. > means they're equal
+equal.nest.fate<-all(unlist(apply(cell_modeling%>%select(ends_with(comparison_list[j])),2,function(x) car::leveneTest(x~as.factor(flooded_fate),data=cell_modeling)[1,3]>0.05)))
+}else{
+  print("ADD var.test")
+}
+
+    #use standard t-test if they have the same variance/mean (set var.equal=T), welch's t-test, if different, is the default
+if(equal.nest.fate==T){
+      # collect the differences in mean between successful and failed nests (failed-success, so expect neg if success is larger and pos if flooded is lower)
+results1$Difference <-unlist(apply(cell_modeling%>%select(ends_with(comparison_list[j])),2,function(x) diff(t.test(x ~ as.factor(flooded_fate),data=cell_modeling,var.equal=T)[["estimate"]])))
+      # collect the p value of the difference
+results1$p.Value <-unlist(apply(cell_modeling%>%select(ends_with(comparison_list[j])),2,function(x) t.test(x ~ as.factor(flooded_fate),data=cell_modeling,var.equal=T)[["p.value"]]))
+      # add variable names
+results1$Variable <-names(unlist(apply(cell_modeling%>%select(ends_with(comparison_list[j])),2,function(x) t.test(x ~ as.factor(flooded_fate),data=cell_modeling,var.equal=T)[["p.value"]])))
+      # add add comparison type
+results1$Type<-rep(comparison_list[j],n_results)
+      #add results to list
+results_list1[[j]]<-results1
+
+}else{
+results1$Difference <-unlist(apply(cell_modeling%>%select(ends_with(comparison_list[j])),2,function(x) diff(t.test(x ~ as.factor(flooded_fate),data=cell_modeling)[["estimate"]])))
+      # collect the p value of the difference
+results1$p.Value <-unlist(apply(cell_modeling%>%select(ends_with(comparison_list[j])),2,function(x) t.test(x ~ as.factor(flooded_fate),data=cell_modeling)[["p.value"]]))
+      # add variable names
+results1$Variable <-names(unlist(apply(cell_modeling%>%select(ends_with(comparison_list[j])),2,function(x) t.test(x ~ as.factor(flooded_fate),data=cell_modeling)[["p.value"]])))
+      # add add comparison type
+results1$Type<-rep(comparison_list[j],n_results)
+      #add results to list
+results_list1[[j]]<-results1
+}
+
+}
+
+all_results1<-do.call('rbind',results_list1)
+all_results1[,c(3:4)]<-round(all_results1[,c(3:4)],4)
+
+write.csv(all_results1,paste0(outDir,"categorical_differences_statistics.csv"),row.names=F)
+```
+
+
+## Test for statistically significant relationships between mean and variance in SR time series and continuous nest responses
+
+We will use generalized linear mixed-effects models to account for pseudo-replication within HLS pixels. Multiple nests that fall within the same pixel get assigned the same value at at pixel. Each nest is in essence a replicate sample of each pixel, causing spectral time series to be spatially correlated. Accounting for pixel ID as a random effect can account for this non-independence.
+```{r}
+# look at correlation among variables- all correlated, run separate
+all_terms<-c("Green_mean","Blue_mean","Red_mean","NIR_mean","SWIR1_mean","SWIR2_mean",
+             "Green_var","Blue_var","Red_var","NIR_var","SWIR1_var","SWIR2_var")
+cor(nest_modeling[,all_terms])
+
+## Analysis Functions
+#---------------------------------------------------------------
+# Check for over dispersion
+ODFunc<-function(x){
+  chisq<-sum((resid(x, type='pearson')^2)) 
+  chisq/df.residual(x)
+  ##significantly greater than 1? 
+  out<-1-pchisq(chisq, df.residual(x))
+  print(out);print(ifelse(out<=0.05, "significant","Not significant"))
+}
+
+## Test different error distribution fits
+#---------------------------------------------------------------------------
+# 1 . start with a simple glmm without flood metrics
+####
+#nest model overdispersed. Negbinomial better fit.
+mod<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year), data=nest_modeling, family=binomial(link="logit"))
+mod<-glmmTMB(flooded_fate ~ (1|cell_year), data=nest_modeling, family=binomial(link="logit"))
+
+
+
+  # look at diagnostic plots to see if they meet assumptions of non-dependence etc
+bmod_simres <- simulateResiduals(mod)
+plot(bmod_simres)
+
+  #over dispersed?
+ODFunc(mod)
+
+
+
+# 2. try a distribution that accounts for overdispersion - betabinomial, lognormal
+####
+od.mod<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell), data=nest_modeling, family=betabinomial(link="logit"))
+  
+
+  #diagnostic plots with simulated residuals
+bbmod_simres <- simulateResiduals(od.mod)
+plot(bbmod_simres)
+  #look pretty good
+```
+
+```{r}
+#Fit models
+# categorical fate (success or flood-failed)
+cat.rm<-glmmTMB(flooded_fate ~ (1|cell_year)+Red_mean, data=nest_modeling, family=binomial(link="logit"))
+cat.rv<-glmmTMB(flooded_fate ~ (1|cell_year)+Red_var, data=nest_modeling, family=binomial(link="logit"))
+cat.rmin<-glmmTMB(flooded_fate ~ (1|cell_year)+Red_min, data=nest_modeling, family=binomial(link="logit"))
+cat.gm<-glmmTMB(flooded_fate ~ (1|cell_year)+Green_mean, data=nest_modeling, family=binomial(link="logit"))
+cat.gv<-glmmTMB(flooded_fate ~ (1|cell_year)+Green_var, data=nest_modeling, family=binomial(link="logit"))
+cat.gmin<-glmmTMB(flooded_fate ~ (1|cell_year)+Green_min, data=nest_modeling, family=binomial(link="logit"))
+cat.bm<-glmmTMB(flooded_fate ~ (1|cell_year)+Blue_mean, data=nest_modeling, family=binomial(link="logit"))
+cat.bv<-glmmTMB(flooded_fate ~ (1|cell_year)+Blue_var, data=nest_modeling, family=binomial(link="logit"))
+cat.bmin<-glmmTMB(flooded_fate ~ (1|cell_year)+Blue_min, data=nest_modeling, family=binomial(link="logit"))
+cat.nm<-glmmTMB(flooded_fate ~ (1|cell_year)+NIR_mean, data=nest_modeling, family=binomial(link="logit"))
+cat.nv<-glmmTMB(flooded_fate ~ (1|cell_year)+NIR_var, data=nest_modeling, family=binomial(link="logit"))
+cat.nmin<-glmmTMB(flooded_fate ~ (1|cell_year)+NIR_min, data=nest_modeling, family=binomial(link="logit"))
+cat.s1m<-glmmTMB(flooded_fate ~ (1|cell_year)+SWIR1_mean, data=nest_modeling, family=binomial(link="logit"))
+cat.s1v<-glmmTMB(flooded_fate ~ (1|cell_year)+SWIR1_var, data=nest_modeling, family=binomial(link="logit"))
+cat.s1min<-glmmTMB(flooded_fate ~ (1|cell_year)+SWIR1_min, data=nest_modeling, family=binomial(link="logit"))
+cat.s2m<-glmmTMB(flooded_fate ~ (1|cell_year)+SWIR2_mean, data=nest_modeling, family=binomial(link="logit"))
+cat.s2v<-glmmTMB(flooded_fate ~ (1|cell_year)+SWIR2_var, data=nest_modeling, family=binomial(link="logit"))
+cat.s2min<-glmmTMB(flooded_fate ~ (1|cell_year)+SWIR2_min, data=nest_modeling, family=binomial(link="logit"))
+cat.flatsm<-glmmTMB(flooded_fate ~ (1|cell_year)+FLATS_mean, data=nest_modeling, family=binomial(link="logit"))
+cat.flatsv<-glmmTMB(flooded_fate ~ (1|cell_year)+FLATS_var, data=nest_modeling, family=binomial(link="logit"))
+cat.flatsmax<-glmmTMB(flooded_fate ~ (1|cell_year)+FLATS_max, data=nest_modeling, family=binomial(link="logit"))
+cat.tcm<-glmmTMB(flooded_fate ~ (1|cell_year)+TCWet_mean, data=nest_modeling, family=binomial(link="logit"))
+cat.tcv<-glmmTMB(flooded_fate ~ (1|cell_year)+TCWet_var, data=nest_modeling, family=binomial(link="logit"))
+cat.tcmax<-glmmTMB(flooded_fate ~ (1|cell_year)+TCWet_max, data=nest_modeling, family=binomial(link="logit"))
+cat.waterm<-glmmTMB(flooded_fate ~ (1|cell_year)+water_mean, data=nest_modeling, family=binomial(link="logit"))
+cat.waterv<-glmmTMB(flooded_fate ~ (1|cell_year)+water_var, data=nest_modeling, family=binomial(link="logit"))
+cat.watermax<-glmmTMB(flooded_fate ~ (1|cell_year)+water_max, data=nest_modeling, family=binomial(link="logit"))
+cat.ndwim<-glmmTMB(flooded_fate ~ (1|cell_year)+NDWI_mean, data=nest_modeling, family=binomial(link="logit"))
+cat.ndwiv<-glmmTMB(flooded_fate ~ (1|cell_year)+NDWI_var, data=nest_modeling, family=binomial(link="logit"))
+cat.ndwimax<-glmmTMB(flooded_fate ~ (1|cell_year)+NDWI_max, data=nest_modeling, family=binomial(link="logit"))
+
+# quantitative fate (proportion nest contents lost to flooding)
+prop.rm<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+Red_mean, data=nest_modeling, family=binomial(link="logit"))
+prop.rv<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+Red_var, data=nest_modeling, family=binomial(link="logit"))
+prop.rmin<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+Red_min, data=nest_modeling, family=binomial(link="logit"))
+prop.gm<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+Green_mean, data=nest_modeling, family=binomial(link="logit"))
+prop.gv<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+Green_var, data=nest_modeling, family=binomial(link="logit"))
+prop.gmin<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+Green_min, data=nest_modeling, family=binomial(link="logit"))
+prop.bm<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+Blue_mean, data=nest_modeling, family=binomial(link="logit"))
+prop.bv<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+Blue_var, data=nest_modeling, family=binomial(link="logit"))
+prop.bmin<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+Blue_min, data=nest_modeling, family=binomial(link="logit"))
+prop.nm<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+NIR_mean, data=nest_modeling, family=binomial(link="logit"))
+prop.nv<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+NIR_var, data=nest_modeling, family=binomial(link="logit"))
+prop.nmin<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+NIR_min, data=nest_modeling, family=binomial(link="logit"))
+prop.s1m<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+SWIR1_mean, data=nest_modeling, family=binomial(link="logit"))
+prop.s1v<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+SWIR1_var, data=nest_modeling, family=binomial(link="logit"))
+prop.s1min<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+SWIR1_min, data=nest_modeling, family=binomial(link="logit"))
+prop.s2m<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+SWIR2_mean, data=nest_modeling, family=binomial(link="logit"))
+prop.s2v<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+SWIR2_var, data=nest_modeling, family=binomial(link="logit"))
+prop.s2min<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+SWIR2_min, data=nest_modeling, family=binomial(link="logit"))
+prop.flatsm<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+FLATS_mean, data=nest_modeling, family=binomial(link="logit"))
+prop.flatsv<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+FLATS_var, data=nest_modeling, family=binomial(link="logit"))
+prop.flatsmax<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+FLATS_max, data=nest_modeling, family=binomial(link="logit"))
+prop.tcm<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+TCWet_mean, data=nest_modeling, family=binomial(link="logit"))
+prop.tcv<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+TCWet_var, data=nest_modeling, family=binomial(link="logit"))
+prop.tcmax<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+TCWet_max, data=nest_modeling, family=binomial(link="logit"))
+prop.waterm<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+water_mean, data=nest_modeling, family=binomial(link="logit"))
+prop.waterv<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+water_var, data=nest_modeling, family=binomial(link="logit"))
+prop.watermax<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+water_max, data=nest_modeling, family=binomial(link="logit"))
+prop.ndwim<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+NDWI_mean, data=nest_modeling, family=binomial(link="logit"))
+prop.ndwiv<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+NDWI_var, data=nest_modeling, family=binomial(link="logit"))
+prop.ndwimax<-glmmTMB(cbind(flooded_cont,maxeggs-flooded_cont) ~ (1|cell_year)+NDWI_max, data=nest_modeling, family=binomial(link="logit"))
+
+#list to contain all the models
+cat_list<-list(cat.bm,cat.bv,cat.bmin,cat.gm,cat.gv,cat.gmin,cat.rm,cat.rv,cat.rmin,cat.nm,cat.nv,cat.nmin,cat.s1m,cat.s1v,cat.s1min,cat.s2m,cat.s2v,cat.s2min,cat.flatsm,cat.flatsv,cat.flatsmax,cat.waterm,cat.waterv,cat.watermax,cat.ndwim,cat.ndwiv,cat.ndwimax,cat.tcm,cat.tcv,cat.tcmax)
+prop_list<-list(prop.bm,prop.bv,prop.bmin,prop.gm,prop.gv,prop.gmin,prop.rm,prop.rv,prop.rmin,prop.nm,prop.nv,prop.nmin,prop.s1m,prop.s1v,prop.s1min,prop.s2m,prop.s2v,prop.s2min,prop.flatsm,prop.flatsv,prop.flatsmax,prop.waterm,prop.waterv,prop.watermax,prop.ndwim,prop.ndwiv,prop.ndwimax,prop.tcm,prop.tcv,prop.tcmax)
+
+#add all the model lists to a list
+mod_list<-list(cat_list,prop_list)
+#name the response in the same order
+response_list<-c("Success.FloodFail","Proportion.Nest.Contents.Flooded")
+```
+
+## Model Inference
+#---------------------------------------------------------------------
+```{r}
+results_list<-list()
+
+#for each response variable model list...
+for(j in 1:length(mod_list)){
+
+mods<-mod_list[[j]]
+
+results<-data.frame(Response=NA,Variable=NA, Odds.Ratio=NA, Conf.High=NA, Conf.Low=NA, Change.In.Response=NA,p.Value=NA,LRT=NA)
+
+for(i in 1:length(mods)){
+#format the coefficients and confidence intervals
+coef.temp <- broom.mixed::tidy(mods[[i]], conf.int = TRUE)
+
+results[i,]$Response<-response_list[j]
+results[i,]$Variable<-coef.temp[2,]$term
+#Odds ratio is the percent change in the original odds of the response. 1.05=5% increase in the odds (success/fails).
+results[i,]$Odds.Ratio<-exp(coef.temp[2,]$estimate)
+results[i,]$Conf.High<-exp(coef.temp[2,]$conf.high)
+results[i,]$Conf.Low<-exp(coef.temp[2,]$conf.low)
+#subtract the response (y) when x=0 from the response when x=1. Positive means increase, negative means decreasing impact.
+results[i,]$Change.In.Response<-plogis(coef.temp[1,]$estimate+coef.temp[2,]$estimate)-plogis(coef.temp[1,]$estimate)
+results[i,]$p.Value<-coef.temp[2,]$p.value
+# ANOVA- is the residual deviance significantly improved by adding the spectral variable?
+results[i,]$LRT<-car::Anova(mods[[i]],type="II")[,3] #returns the p value of chi squared statistic
+}
+
+results$Variable<-factor(results$Variable, levels=c('Blue_mean', 'Green_mean', 'Red_mean', 'NIR_mean', 'SWIR1_mean',
+                                      'SWIR2_mean','FLATS_mean','NDWI_mean','TCWet_mean','water_mean',
+                                      'Blue_min', 'Green_min', 'Red_min', 'NIR_min', 'SWIR1_min',
+                                      'SWIR2_min','FLATS_max','NDWI_max','TCWet_max','water_max',
+                                      'Blue_var', 'Green_var', 'Red_var', 'NIR_var', 'SWIR1_var',
+                                      'SWIR2_var','FLATS_var','NDWI_var','TCWet_var','water_var'))
+results_list[[j]]<-results
+}
+
+all_results<-do.call('rbind',results_list)
+  #make inf and super big values cap at 1000
+all_results<-all_results%>%
+  mutate(Odds.Ratio=ifelse(Odds.Ratio>10000|Odds.Ratio=="Inf",10000,Odds.Ratio),
+         Conf.High=ifelse(Conf.High>10000|Conf.High=="Inf",10000,Conf.High))
+  # round everything
+all_results[,-c(1:2)]<-round(all_results[,-c(1:2)],4)
+#lower SWIR2 variance in pixels with a higher proportion of successful nests (pval=0.09, odds ratio ~0, Chisq from ANOVA 0.055), higher variance and mean in CFMask water classification in pixels with a higher mean proportion of nest contents flooded (pval=0.003, odds ratios greater than 1000(lower ci 457 for mean, 619 for variance), Chisq from ANOVA 0.003)
+write.csv(all_results,paste0(outDir,"nest_response_band_relationship_statistics.csv"),row.names=F)
+
+```

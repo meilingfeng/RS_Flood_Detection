@@ -1,0 +1,241 @@
+---
+output:
+  pdf_document: default
+  html_document: default
+---
+
+## Script goals:
+* read in HLS and Planet surface reflectance time series for logger and SALS nests at test marshes [DE bay and ATT (DE/NJ), Hammonnasset (CT), Drakes Island and Scarborough(ME)]
+  + These data have already been processed in google earth engine for clear pixel filtering and offset application
+* Transform surface reflectance time series into water indicator time series
+  + Compare different indicators for HLS data
+  + Just calculate NDVI for planet data
+  + Plot and check correlation with water logger time series to test if water indicators detect relative water levels (filter date-times of logger data to match SR data)
+* Summarize spectral and logger time series into overall flooding severity 
+  + use indicator thresholds for spectral data and water depth-average elevation to get inundation depth for logger data
+  + sum all values in timeseries above thresholds (filter SR timeseries to dates of water data collection)
+  + Compare NDVI between HLS and Planet temporal resolutions (aggregate planet to 30m spatial res)
+  + Compare NDVI between HLS and Planet spatial resolution (align temporal resolutions)
+* Summarize spectral time series into multiple windows and select the best one for nest data
+  + load climwin package
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_chunk$set(comment = NA)
+```
+
+# Load packages
+```{r}
+#devtools::install_github("BLNNdevs/BLNN")
+packages <- c('terra','tidyverse','sf','viridis','patchwork','rje',"BLNN","nnet","rstan")
+
+invisible(lapply(packages, library, character.only = TRUE))
+
+set.seed(2048)
+
+```
+
+# Set directories
+```{r}
+#Dir<-"D:/Dissertation/02_ch_flood_risk_detection/Data/"
+Dir<-"R:/Emily F/Dissertation/02_ch_flood_risk_detection/Data"
+```
+
+
+# Load data
+```{r}
+log_dat_indiv<-read.csv(paste0(Dir,"/Outputs/Aligned_Flood_Patterns/log_WI_aligned_indiv_thresh.csv"))%>%
+  mutate(site=case_when(
+    grepl("Surface",id)~"ATT",
+    grepl("6",id)~"Scarb",
+    grepl("trib",id)~"SMM"
+  ))%>%
+  pivot_longer(contains(c("_fld")),names_to = c("WI","Flood_Metric"),names_pattern =  "^([^_]*)_fld_(.*)$",values_to = "Values")%>%
+  pivot_longer(contains("thresh_"), names_to = "WI2", names_prefix = "thresh_",values_to = "thresh")%>%
+  filter(WI==WI2)%>%
+  select(-WI2)%>%
+  mutate(thresh=round(thresh,7))
+
+
+log_thresh_indiv<-read.csv(paste0(Dir,"/Outputs/Optimal_Thresholds_Windows/log_indiv_sites_optimal_windows_thresh.csv"))%>%
+  mutate(site=case_when(
+    grepl("Surface",site)~"ATT",
+    grepl("6",site)~"Scarb",
+    grepl("trib",site)~"SMM"
+  ))%>%
+  rename(thresh_opt=thresh,
+         n_weeks_opt=n_weeks)
+
+#filter out only the optimal windows/thresholds
+log_dat_indiv2<-log_dat_indiv%>%
+  inner_join(log_thresh_indiv,by=c("site","WI","Flood_Metric","thresh"="thresh_opt","n_weeks"="n_weeks_opt"))
+
+
+
+
+sals_dat_indiv<-read.csv(paste0(Dir,"/Outputs/Aligned_Flood_Patterns/sals_WI_aligned_indiv_thresh.csv"))%>%
+   pivot_longer(contains(c("_fld")),names_to = c("WI","Flood_Metric"),names_pattern =  "^([^_]*)_fld_(.*)$",values_to = "Values")%>%
+  pivot_longer(contains("thresh_"), names_to = "WI2", names_prefix = "thresh_",values_to = "thresh")%>%
+  filter(WI==WI2)%>%
+  select(-WI2)%>%
+  mutate(thresh=round(thresh,7))
+
+sals_thresh_indiv<-read.csv(paste0(Dir,"/Outputs/Optimal_Thresholds_Windows/sals_indiv_sites_optimal_windows_thresh.csv"))%>%
+  rename(thresh_opt=thresh,
+         n_weeks_opt=n_weeks)
+#filter out only the optimal windows/thresholds
+sals_dat_indiv2<-sals_dat_indiv%>%
+  inner_join(sals_thresh_indiv,by=c("site","WI","Flood_Metric","thresh"="thresh_opt","n_weeks"="n_weeks_opt"))
+
+
+
+log_dat_all<-read.csv(paste0(Dir,"/Outputs/Aligned_Flood_Patterns/log_WI_aligned_overall_thresh.csv"))%>%
+  mutate(site=case_when(
+    grepl("Surface",id)~"ATT",
+    grepl("6",id)~"Scarb",
+    grepl("trib",id)~"SMM"
+  ))%>%
+  pivot_longer(contains(c("_fld")),names_to = c("WI","Flood_Metric"),names_pattern =  "^([^_]*)_fld_(.*)$",values_to = "Values")%>%
+  pivot_longer(contains("thresh_"), names_to = "WI2", names_prefix = "thresh_",values_to = "thresh")%>%
+  filter(WI==WI2)%>%
+  select(-WI2)%>%
+  mutate(thresh=round(thresh,7))
+
+log_thresh_all<-read.csv(paste0(Dir,"/Outputs/Optimal_Thresholds_Windows/log_all_sites_optimal_windows_thresh.csv"))%>%
+  rename(thresh_opt=thresh,
+         n_weeks_opt=n_weeks)
+
+#filter out only the optimal windows/thresholds
+log_dat_all2<-log_dat_all%>%
+  inner_join(log_thresh_all,by=c("WI","Flood_Metric","thresh"="thresh_opt","n_weeks"="n_weeks_opt"))
+
+
+
+
+sals_dat_all<-read.csv(paste0(Dir,"/Outputs/Aligned_Flood_Patterns/sals_WI_aligned_overall_thresh.csv"))%>%
+   pivot_longer(contains(c("_fld")),names_to = c("WI","Flood_Metric"),names_pattern =  "^([^_]*)_fld_(.*)$",values_to = "Values")%>%
+  pivot_longer(contains("thresh_"), names_to = "WI2", names_prefix = "thresh_",values_to = "thresh")%>%
+  filter(WI==WI2)%>%
+  select(-WI2)%>%
+  mutate(thresh=round(thresh,7))
+
+sals_thresh_all<-read.csv(paste0(Dir,"/Outputs/Optimal_Thresholds_Windows/sals_all_sites_optimal_windows_thresh.csv"))%>%
+  rename(thresh_opt=thresh,
+         n_weeks_opt=n_weeks)
+#filter out only the optimal windows/thresholds
+sals_dat_all2<-sals_dat_all%>%
+  inner_join(sals_thresh_all,by=c("WI","Flood_Metric","thresh"="thresh_opt","n_weeks"="n_weeks_opt"))
+
+
+
+```
+
+```{r}
+ggplot(sals_dat_indiv2%>%filter(Flood_Metric=="freq"),aes(y=flooded_prop,x=Values,group=site))+
+  geom_point(aes(color=site))+
+  geom_smooth(method="lm",se=F,aes(color=site))+
+  facet_wrap(~WI,scales="free")
+```
+
+
+# Build  your neurtal network object and set its specifications
+
+```{r}
+LinearNet<-BLNN_Build(ncov=2, nout=1, hlayer_size = 3,# how many covariates, how many response variables (outputs), how many hidden layers
+                      actF = "tanh", costF = "MSE", outF = "linear" #cost function is what the model accuracy is evaluated by
+                      )# don't specify hyper parameters to not use bayes
+```
+
+# format the data into covariates and response
+```{r}
+breaks<-lapply(select(sals_WI_sum,contains("thresh")),function(x){unique(x)})
+#select WI summaries for one time window*threshold combo at a time
+sals_WI_sum_filtered<-sals_WI_sum%>%
+  filter(n_weeks==7,
+         thresh_NDVI==breaks[["thresh_NDVI"]][5],
+         thresh_NDWImcf==breaks[["thresh_NDWImcf"]][5],
+         thresh_NDWIxu==breaks[["thresh_NDWIxu"]][5],
+         thresh_WIfisher==breaks[["thresh_WIfisher"]][5],
+         thresh_FLATS==breaks[["thresh_FLATS"]][5],
+         thresh_NDVI_ps==breaks[["thresh_NDVI_ps"]][5],
+         thresh_NDWImcf_ps==breaks[["thresh_NDWImcf_ps"]][5],
+         thresh_TCWet==breaks[["thresh_TCWet"]][5])%>%
+  filter(!is.na(flooded_prop))
+
+data<-sals_WI_sum_filtered%>%
+  select(NDWImcf_fld_sev,VH_fld_sev)
+
+data<-scale(data)
+
+targ<-data.matrix(sals_WI_sum_filtered$flooded_prop)
+```
+
+# Train the network. 
+Use nnet package to act as baseline and use four Bayesian methods to explore their use. Due to the differences between each sampling method it may be necessary to make changes to one or multiple elements inside the control list of each training call.    
+```{r}
+nnetBasesline<-nnet(data, targ, size=3)
+nnetPredictions<-predict(nnetBasesline)
+```
+
+```{r}
+LinearHMC <- BLNN_Train(NET = LinearNet,
+                          x = data,
+                          y = targ,
+                          iter = 10000,
+                          chains = 1,
+                          algorithm = "HMC",
+                          display = 0, control = list(adapt_delta = 0.65,
+                                                      Lambda = 0.005,
+                                                      stepsize=2,
+                                                      gamma=3)
+                        )
+```
+
+```{r}
+LinearNUTS <- BLNN_Train(NET = LinearNet,
+                          x = data,
+                          y = targ,
+                          iter = 10000,
+                          chains = 1,
+                          algorithm = "NUTS",
+                          display = 0, control = list(adapt_delta = 0.7,
+                                                      lambda=.005,
+                                                      stepsize=2,
+                                                      gamma=5,
+                                                      max_treedepth=20)
+                                                      
+                        )
+```
+
+```{r, message=FALSE}
+LinearHMCwithEVE <- BLNN_Train(NET = LinearNet,
+                          x = data,
+                          y = targ,
+                          iter = 10000,
+                          chains = 1,
+                          algorithm = "HMC",
+                          evidence = TRUE,
+                          display = 0, control = list(adapt_delta = 0.65,
+                                                      Lambda = 0.005,
+                                                      stepsize=2,
+                                                      gamma=12)
+                        )
+```
+
+```{r}
+LinearNUTSwithEVE <- BLNN_Train(NET = LinearNet,
+                          x = data,
+                          y = targ,
+                          iter = 10000,
+                          chains = 1,
+                          algorithm = "NUTS",
+                          evidence = TRUE,
+                          display = 0, control = list(adapt_delta = 0.99,
+                                                      stepsize=5,
+                                                      gamma=7,
+                                                      max_treedepth=20,
+                                                      adapt_mass=FALSE)
+                                                      
+                        )
+```

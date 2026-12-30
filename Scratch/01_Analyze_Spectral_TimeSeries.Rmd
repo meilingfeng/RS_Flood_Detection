@@ -1,0 +1,1098 @@
+---
+output:
+  pdf_document: default
+  html_document: default
+---
+
+## Script goals:
+* read in HLS and Planet surface reflectance time series for logger and SALS nests at test marshes [DE bay and ATT (DE/NJ), Hammonnasset (CT), Drakes Island and Scarborough(ME)]
+  + These data have already been processed in google earth engine for clear pixel filtering and offset application
+* Transform surface reflectance time series into water indicator time series
+  + Compare different indicators for HLS data
+  + Just calculate NDVI for planet data
+  + Plot and check correlation with water logger time series to test if water indicators detect relative water levels (filter date-times of logger data to match SR data)
+* Summarize spectral and logger time series into overall flooding severity 
+  + Summarize spectral time series using different water indicator thresholds
+  + Summarize spectral time series into multiple windows 
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_chunk$set(comment = NA)
+```
+
+# Load packages
+```{r}
+packages <- c('terra','tidyverse','sf','viridis','patchwork','rje')
+invisible(lapply(packages, library, character.only = TRUE))
+ #expit, logit transformations
+```
+
+# Set directories
+```{r}
+#Dir<-"D:/Dissertation/02_ch_flood_risk_detection/Data/"
+Dir<-"R:/Emily F/Dissertation/02_ch_flood_risk_detection/Data"
+```
+
+# 1. Spectral Flood Data
+
+## 1.a. Read in HLS and Planet SR time series
+
+These time series have been extracted using Google Earth Engine. This extraction process included:
+- Filtering pixels based on the Quality Assessment (Fmask) band; removing pixels that were cloud, cloud dilation, cloud shadow, or high aerosol
+- Applying the 0.0001 scaling factor to all SR values
+- Calculating the weighted average (by coverage), min, and max SR value within a 30m2 buffer of each nest and logger point
+- Filter to case study marshes (ATT, Hammonassett/Hammock/Salt Meadow Marsh, Scarborough/Spurwink Marsh)
+
+
+```{r, warning=FALSE}
+# need to buffer spectral data by a little bit (3m)- otherwise there are no cloud free pixels directly over the logger locations. Don't buffer too much or it starts to become inaccurate (low corelation with surface water measures)
+
+#first load data for SALS nests
+sals_hls<-read.csv(paste0(Dir,"/Inputs/Environmental_Covariates/HLS_timeseries/HLS_GEEextract/HLS_timeseries_SALS_nests_bp_SY_HM_HO_AT_6m2.csv"))%>%
+  #filter(str_detect(id,"^SY|HO|HM|AT")&str_detect(id,"^..(1[7-9]|2[0-4])"))%>%
+  #select(-system.index,-.geo,-fate,-contains(c("min","mean")))%>%
+  #mutate(satellite_date=ymd(gsub("_","-",Date)),
+  #       datetime = ymd_hms(paste(Date, Time), tz = "America/New_York"))%>%
+ #rename_with(~ sub("_max$", "", .x))%>%
+  #select(-Date,-Time,-Lat,-Long,-bp)
+  mutate(satellite_date=ymd(satellite_date),
+         datetime=ymd_hms(datetime))
+sals_sar<-read.csv(paste0(Dir,"/Inputs/Environmental_Covariates/Sentinel1_timeseries/sar_timeseries_sals_nests_bp_SY_HM_HO_AT_6m2.csv"))%>%
+  filter(str_detect(id,"^SY|HO|HM|AT")&str_detect(id,"^..(1[7-9]|2[0-4])"))%>%
+  dplyr::select(-system.index,-.geo,-fate,-contains("mean"))%>%
+  mutate(satellite_date=ymd(gsub("_","-",Date)),
+         datetime = ymd_hms(paste(Date, Time), tz = "America/New_York"))%>%
+  rename_with(~ sub("_min$", "", .x))%>%
+  dplyr::select(-Date,-Time,-Lat,-Long,-bp,-Year)
+  
+  #list planetscope csv's for each site
+file_list<-unlist(map(paste0(Dir,"/Inputs/Environmental_Covariates/Planet_timeseries/PS_GEEextract/"),~list.files(.,pattern = "^PS_timeseries_sals_nests_bp",full.names=T)))
+  # read csv file names into R as list of dataframes/tibbles
+df_list<-map(file_list,read.csv)
+  # rbind them all together
+sals_ps<-do.call('rbind',df_list)%>%
+  # apply tidying workflow to the combined dataframe
+  filter(str_detect(id,"^SY|HO|HM|AT")&str_detect(id,"^..(1[7-9]|2[0-4])"))%>%
+  dplyr::select(-system.index,-.geo,-fate,-contains(c("min","mean")))%>%
+  mutate(satellite_date=ymd(gsub("_","-",Date)),
+         datetime = ymd_hms(paste(Date, Time), tz = "America/New_York"))%>%
+  rename_with(~ sub("_max$", "", .x))%>%
+  dplyr::select(-Date,-Time,-bp,-Year)
+
+
+
+#then load data for loggers
+scarb_hls<-read.csv(paste0(Dir,"/Inputs/Environmental_Covariates/HLS_timeseries/HLS_GEEextract/HLS_timeseries_bbennett_scarb_loggers_6m2.csv"))%>%
+  dplyr::select(-system.index,-.geo,-contains(c("min","mean")),-crd_sys, -site)%>%
+    mutate(satellite_date=ymd(gsub("_","-",Date)),
+         datetime = ymd_hms(paste(Date, Time), tz = "America/New_York"))%>%
+  filter(!str_detect(logger,"Well6$"))%>%
+  rename(id=logger)%>%
+  rename_with(~ sub("_max$", "", .x))%>%
+  dplyr::select(-Date,-Time)
+# offset was already applied to HLS??
+scarb_sar<-read.csv(paste0(Dir,"/Inputs/Environmental_Covariates/Sentinel1_timeseries/sar_timeseries_bbennett_scarb_loggers_6m2.csv"))%>%
+  dplyr::select(-system.index,-.geo,-contains(c("mean")),-crd_sys, -site)%>%
+    mutate(satellite_date=ymd(gsub("_","-",Date)),
+         datetime = ymd_hms(paste(Date, Time), tz = "America/New_York"))%>%
+  filter(!str_detect(logger,"Well6$"))%>%
+  rename(id=logger)%>%
+  rename_with(~ sub("_min$", "", .x))%>%
+  dplyr::select(-Date,-Time)
+scarb_ps<-read.csv(paste0(Dir,"/Inputs/Environmental_Covariates/Planet_timeseries/PS_GEEextract/PS_timeseries_bbennett_scarb_loggers_6m2.csv"))%>%
+  dplyr::select(-system.index,-.geo,-contains(c("min","mean")))%>%
+    mutate(satellite_date=ymd(gsub("_","-",Date)),
+         datetime = ymd_hms(paste(Date, Time), tz = "America/New_York"))%>%
+  filter(!str_detect(logger,"Well6$"))%>%
+  rename(id=logger)%>%
+  rename_with(~ sub("_max$", "", .x))%>%
+  dplyr::select(-Date,-Time,-site,-crd_sys)
+
+
+att_hls<-read.csv(paste0(Dir,"/Inputs/Environmental_Covariates/HLS_timeseries/HLS_GEEextract/HLS_timeseries_kripple_de_nj_loggers_6m2.csv"))%>%  
+  dplyr::select(-system.index,-.geo,-contains(c("min","mean")))%>%
+    mutate(satellite_date=ymd(gsub("_","-",Date)),
+         datetime = ymd_hms(paste(Date, Time), tz = "America/New_York"))%>%
+  filter(str_detect(logger,"^ATT|Surface"))%>%
+  rename(id=logger)%>%
+  rename_with(~ sub("_max$", "", .x))%>%
+  dplyr::select(-Date,-Time)
+att_sar<-read.csv(paste0(Dir,"/Inputs/Environmental_Covariates/Sentinel1_timeseries/sar_timeseries_kripple_de_nj_loggers_6m2.csv"))%>%
+  dplyr::select(-system.index,-.geo,-contains(c("mean")))%>%
+    mutate(satellite_date=ymd(gsub("_","-",Date)),
+         datetime = ymd_hms(paste(Date, Time), tz = "America/New_York"))%>%
+  filter(str_detect(logger,"^ATT|Surface"))%>%
+  rename(id=logger)%>%
+  rename_with(~ sub("_min$", "", .x))%>%
+  dplyr::select(-Date,-Time)
+att_ps<-read.csv(paste0(Dir,"/Inputs/Environmental_Covariates/Planet_timeseries/PS_GEEextract/PS_timeseries_kripple_de_nj_loggers_6m2.csv"))%>%
+  dplyr::select(-system.index,-.geo,-contains(c("min","mean")))%>%
+    mutate(satellite_date=ymd(gsub("_","-",Date)),
+         datetime = ymd_hms(paste(Date, Time), tz = "America/New_York"))%>%
+  filter(str_detect(logger,"^ATT|Surface"))%>%
+  rename(id=logger)%>%
+  rename_with(~ sub("_max$", "", .x))%>%
+  dplyr::select(-Date,-Time)
+
+
+
+smm_hls<-read.csv(paste0(Dir,"/Inputs/Environmental_Covariates/HLS_timeseries/HLS_GEEextract/HLS_timeseries_jsaitz_smm_loggers_6m2.csv"))%>%  
+  dplyr::select(-system.index,-.geo,-contains(c("min","mean")))%>%
+    mutate(satellite_date=ymd(gsub("_","-",Date)),
+         datetime = ymd_hms(paste(Date, Time), tz = "America/New_York"))%>%
+  filter(str_detect(logger,"^w_"))%>%
+  rename(id=logger)%>%
+  rename_with(~ sub("_max$", "", .x))%>%
+  dplyr::select(-Date,-Time,-site,-x,-y,-coord_syst)
+smm_sar<-read.csv(paste0(Dir,"/Inputs/Environmental_Covariates/Sentinel1_timeseries/sar_timeseries_jsaitz_smm_loggers_6m2.csv"))%>%
+  dplyr::select(-system.index,-.geo,-contains(c("mean")))%>%
+    mutate(satellite_date=ymd(gsub("_","-",Date)),
+         datetime = ymd_hms(paste(Date, Time), tz = "America/New_York"))%>%
+  filter(str_detect(logger,"^w_"))%>%
+  rename(id=logger)%>%
+  rename_with(~ sub("_min$", "", .x))%>%
+  dplyr::select(-Date,-Time,-site,-x,-y,-coord_syst)
+smm_ps<-read.csv(paste0(Dir,"/Inputs/Environmental_Covariates/Planet_timeseries/PS_GEEextract/PS_timeseries_jsaitz_smm_loggers_6m2.csv"))%>%
+  dplyr::select(-system.index,-.geo,-contains(c("min","mean")))%>%
+    mutate(satellite_date=ymd(gsub("_","-",Date)),
+         datetime = ymd_hms(paste(Date, Time), tz = "America/New_York"))%>%
+  filter(str_detect(logger,"^w_"))%>%
+  rename(id=logger)%>%
+  rename_with(~ sub("_max$", "", .x))%>%
+  dplyr::select(-Date,-Time,-site,-coord_syst,-x,-y)
+
+#combine RS datasets across loggers
+logger_hls<-rbind(scarb_hls, att_hls, smm_hls)
+logger_sar<-rbind(scarb_sar, att_sar, smm_sar)
+logger_ps<-rbind(scarb_ps, att_ps, smm_ps)
+
+#visualize a time series at one point
+plot_dat_hls<-logger_hls%>%
+  filter(id=="21216808-Mouth"&satellite_date>"2023-01-01"&satellite_date<"2024-01-01")
+plot_dat_ps<-logger_ps%>%
+  filter(id=="21216808-Mouth"&satellite_date>"2023-01-01"&satellite_date<"2024-01-01")
+
+ggplot()+
+  geom_line(data=plot_dat_hls,aes(x=satellite_date, y=NIR),color="#FFD580")+
+  geom_line(data=plot_dat_hls,aes(x=satellite_date, y=BLUE),color="#ADD8E6")+
+  geom_line(data=plot_dat_ps,aes(x=satellite_date, y=NIR),color="darkorange")+
+  geom_line(data=plot_dat_ps,aes(x=satellite_date, y=BLUE),color="darkblue")+
+  theme_bw()
+
+```
+
+## 1b. Transform the spectral bands into flooding indicators
+
+Calculate water indicators. FLATS is specifically calibrated to mid-Atlantic tidal marsh habitat and accounts for phenological changes in marsh vegetation to distinguish inundation changes in vegetated areas (Narron et al., 2022). However, it was derived from a generalized linear model trained on flooding data from a single marsh site in Georgia, so the model coefficients may not apply consistently to  vegetation and geologic composition in marshes throughout the breeding range. FLATS uses a normalized difference water index (NDWI) based on the red and first SWIR bands in Landsat 8. We will also test NDWI derived by McFeeters, 1996 which has since been modified (Xu 2005) to enhance open water features using the relative difference between the green and SWIR bands to distinguish the high absorption of the SWIR bands by water. The last flooding indicator we will test is tasseled-cap wetness, which compresses multispectral data into a single band that describes physical characteristics best associated with higher water content. Tasseled-cap wetness is sensor specific and the band coefficients have been updated to fit the Landsat-8 OLI sensor (Baig et al., 2014). We will use coefficients used for Landsat 8 because HLS adjusts the bandpass widths of Sentinel-2 to align with the OLI sensor (Claverie et al., 2018). 
+
+```{r}
+
+#Create the function that calculates indicators for all pixel summary values
+CreateWaterIndices.SWIR<-function(dat){
+wi<-dat%>%
+  mutate(pheno=(GREEN-RED)/(GREEN+RED),
+         NDWIflats=(RED-SWIR1)/(RED+SWIR1),
+         FLATS=expit(-1.57+(19.97*NDWIflats)+(68.55*pheno)),
+         NDWIxu=(GREEN-SWIR1)/(GREEN+SWIR1),
+         NDWImcf=(GREEN-NIR)/(GREEN+NIR),
+         NDVI= -1*((NIR-RED)/(NIR+RED)),#make it inverse
+         TCWet=(0.1511*BLUE)+(0.1973*GREEN)+(0.3283*RED)+(0.3407*NIR)-(0.7117*SWIR1)-(0.4559*SWIR2),
+         WIfisher=1.7204+(171*GREEN)+(3*RED)-(70*NIR)-(45*SWIR1)-(71*SWIR2))%>%
+  dplyr::select(-c("pheno","NDWIflats","RED","GREEN","BLUE","NIR","SWIR1","SWIR2"))
+return(wi)
+}
+
+CreateWaterIndices.noSWIR<-function(dat){
+wi<-dat%>%
+  mutate(NDWImcf_ps=(GREEN-NIR)/(GREEN+NIR),
+         NDVI_ps= -1*((NIR-RED)/(NIR+RED)),#make it inverse
+         )%>%
+  dplyr::select(-c("RED","GREEN","BLUE","NIR"))
+return(wi)
+}
+
+logger_hls_ind<-CreateWaterIndices.SWIR(logger_hls)%>%
+  #remove pixels from the same day (usually just a few minutes apart) - take the max- Assume different days are different flood cycles.
+  group_by(id,satellite_date)%>%
+  filter(NDVI==max(NDVI))%>% #use NDVI because it is one of the most correlated WIs with logger depth
+  ungroup()
+logger_ps_ind<-CreateWaterIndices.noSWIR(logger_ps)%>%#replace with logger_ps when data is obtained
+  #remove pixels from the same day (usually just a few minutes apart) - take the max- Assume different days are different flood cycles.
+  group_by(id,satellite_date)%>%
+  filter(NDVI_ps==max(NDVI_ps))%>% #use NDVI because it is one of the most correlated WIs with logger depth
+  ungroup()
+
+sals_hls_ind<-CreateWaterIndices.SWIR(sals_hls)%>%
+  #remove pixels from the same day (usually just a few minutes apart) - take the max- Assume different days are different flood cycles.
+  group_by(id,satellite_date)%>%
+  filter(NDVI==max(NDVI))%>% #use NDVI because it is one of the most correlated WIs with logger depth
+  ungroup()
+sals_ps_ind<-CreateWaterIndices.noSWIR(sals_ps)%>%
+    #remove pixels from the same day (usually just a few minutes apart) - take the max- Assume different days are different flood cycles.
+  group_by(id,satellite_date)%>%
+  filter(NDVI_ps==max(NDVI_ps))%>% #use NDVI because it is one of the most correlated WIs with logger depth
+  ungroup()
+
+#For SAR data, make inverse- low backscatter=more water
+  # also standardize the scales and use the max for each time point
+logger_sar_ind<-logger_sar%>%
+  mutate(VH=VH*-1,
+         VV=VV*-1)%>%
+  group_by(id,satellite_date)%>%
+  filter(VH==max(VH))%>% #use VH because it is most correlated with logger depth
+  ungroup()
+sals_sar_ind<-sals_sar%>%
+  mutate(VH=VH*-1,
+         VV=VV*-1)%>%
+  group_by(id,satellite_date)%>%
+  filter(VH==max(VH))%>% #use VH because it is most correlated with logger depth
+  ungroup()
+
+
+
+#combine all the RS indicators into one dataset
+  # B) Take the max of pixels from WI dataset that were collected on the same day- less than a few hours apart and probably part of the same tide cycle
+logger_all_inds <- logger_hls_ind%>%
+  full_join(logger_sar_ind, by = c("id","satellite_date","datetime"))%>%
+  full_join(logger_ps_ind, by = c("id","satellite_date","datetime"))%>%
+  # remove any outliers (Difference indicies above 1 and below -1) N=20/21759
+  filter(!(NDVI > 1 | NDVI < -1) | is.na(NDVI))%>%
+  filter(!(NDWImcf > 1 | NDWImcf < -1) | is.na(NDWImcf))%>%
+  filter(!(NDVI_ps > 1 | NDVI_ps < -1) | is.na(NDVI_ps))%>%
+  filter(!(NDWImcf_ps > 1 | NDWImcf_ps < -1) | is.na(NDWImcf_ps))%>%
+  filter(!(NDWIxu > 1 | NDWIxu < -1) | is.na(NDWIxu))
+
+sals_all_inds <- sals_hls_ind %>%
+  full_join(sals_sar_ind, by = c("id","satellite_date","site","datetime"))%>%
+  full_join(sals_ps_ind, by = c("id","satellite_date","site","datetime"))%>%
+  dplyr::select(-contains(c("Region")))%>%
+  # remove any outliers (Difference indicies above 1 and below -1)
+    filter(!(NDVI > 1 | NDVI < -1) | is.na(NDVI))%>%
+  filter(!(NDWImcf > 1 | NDWImcf < -1) | is.na(NDWImcf))%>%
+  filter(!(NDVI_ps > 1 | NDVI_ps < -1) | is.na(NDVI_ps))%>%
+  filter(!(NDWImcf_ps > 1 | NDWImcf_ps < -1) | is.na(NDWImcf_ps))%>%
+  filter(!(NDWIxu > 1 | NDWIxu < -1) | is.na(NDWIxu))
+
+```
+
+
+# 2. Calculate ground truthed flooding measures
+
+## 2a. Water logger data 
+
+Read in logger data from 3 case study sites with a high concentration of loggers (Scarborough, Hammock, and ATT)
+```{r}
+
+logger_flooding<-read.csv(paste0(Dir,"/Inputs/Water_Loggers/ME/measurements/Scarb_23_24_BBennett.csv"),stringsAsFactors = T)%>%
+  rbind(read.csv(paste0(Dir,"/Inputs/Water_Loggers/DE_NJ/measurements/ATT_LHC_22_23_24_KRipple_water.csv"),stringsAsFactors = T))%>%
+  rbind(read.csv(paste0(Dir,"/Inputs/Water_Loggers/CT/measurements/SMM_23_24_JSaitz_water.csv"),stringsAsFactors = T))%>%
+  #convert to meters if units are in feet
+  mutate(depth=ifelse(unit%in%c("feet","ft"), depth/3.2808, depth))
+
+# also read in elevation surrounding each logger to identify when the marsh surface is likely to be inundated
+logger_elv<-dplyr::select(read.csv(paste0(Dir,"/Inputs/Environmental_Covariates/Elevation_in_buffers/3DEP_bbennett_scarb_loggers.csv")),logger, elevation=mean)%>%
+  rbind(dplyr::select(read.csv(paste0(Dir,"/Inputs/Environmental_Covariates/Elevation_in_buffers/3DEP_kripple_de_nj_loggers.csv")),logger, elevation=mean))%>%#(taken within a 2m buffer of point)
+  rbind(dplyr::select(read.csv(paste0(Dir,"/Inputs/Environmental_Covariates/Elevation_in_buffers/3DEP_jsaitz_smm_loggers.csv")),logger, elevation=mean))
+
+# add variable that describes water height above average ground surface surrounding logger (2m buffer)
+logger_flooding2<-logger_flooding%>%
+  left_join(logger_elv, by ="logger")%>%
+  mutate(surf_depth=depth-elevation,
+         #also add a binary variable signaling when there is likely water on the surface
+         inund=ifelse(surf_depth>=0,1,0),
+         date= mdy(gsub("/","_",date)),
+         datetime = ymd_hm(paste(date, time), tz = "America/New_York"),
+         month=month(date),
+         day=day(date),
+         doy=yday(date))%>%
+  rename(id=logger)%>%
+  filter(month(date)<11&month(date)>3)%>% #filter between april and october to avoid daylight savings time jumps
+  distinct(id,datetime, .keep_all=T)%>%#remove duplicated records
+  filter(!id%in%c("downstream","21216811-ScRiver_Well6"))#remove records placed at crossings
+
+#aggregate measurements from loggers that have time intervals less than 15 minutes into 15 minute intervals (take the average depths in those intervals)
+logger_flooding2<-logger_flooding2%>% 
+  arrange(id,datetime)%>%
+  group_by(id)%>%
+  mutate(int_length=as.numeric(difftime(datetime, lag(datetime), units = "mins")))
+logger_flooding3<-logger_flooding2%>%
+  filter(int_length<15|int_length>15)%>% #SMM loggers have large time jumps
+  mutate(bin = floor_date(datetime, "15 minutes")) %>%
+  group_by(id,site,bin) %>%
+  summarise(across(c("date","month","day","inund"), first),
+            surf_depth = mean(surf_depth,na.rm=T),
+            depth=mean(depth,na.rm=T),
+            .groups = "drop")%>%
+  rename(datetime=bin)
+logger_flooding4<-logger_flooding2%>%
+  filter(int_length==15)%>%
+  dplyr::select(datetime,id,site,date,month,day,inund,surf_depth,depth)
+#recombine the aggregated data
+logger_flooding5<-rbind(logger_flooding3,logger_flooding4)
+
+
+#visualize time series of surface water
+p1<-ggplot()+
+  geom_line(data=logger_flooding5%>%dplyr::filter(site=="Scarborough Marsh Nonesuch River", month==7,day%in%c(27:29)),
+            aes(x=datetime, y=surf_depth, color=id))+
+  scale_color_brewer(palette="Reds")+
+  ylim(c(-3,3))+
+  theme_bw()
+p2<-ggplot()+
+  geom_line(data=logger_flooding5%>%dplyr::filter(site=="ATT", month==7,day%in%(27:29)),
+            aes(x=datetime, y=surf_depth, color=id))+
+  scale_color_brewer(palette="Blues")+
+  ylim(c(-0.03,0.15))+
+  theme_bw()
+
+p1+theme(legend.position="none")+p2+theme(legend.position="none")
+
+```
+
+Compare WI values to water depths from loggers. Do water indicators correspond to the presence/depth of flood events?
+```{r}
+# 1) look at correlation between logger water depth and WIs- which WI have good correlation with logger water depths?
+dat_cor<-logger_flooding5%>%
+  #create time intervals for each logger record
+  group_by(id)%>%
+  arrange(datetime)%>%
+  mutate(interval=interval(lag(datetime),datetime))%>%
+  dplyr::select(id, interval, surf_depth, depth)%>%
+  #temporally align spectral observations with each logger record based on if it falls within the record's interval
+  inner_join(logger_all_inds, by = "id") %>%# sub different sensors here
+  filter(datetime %within% interval)%>%
+  ungroup()
+
+#plot time series of continuous logger data and spectral data from times with clear images. Similar temporal patterns?
+plot_dat_log<-logger_flooding5%>%
+  filter(id=="21216806-DSBlackptRd"&datetime>"2024-08-30"&date<"2024-10-03")%>%
+  mutate(flood_flag=as.factor(ifelse(surf_depth>0,"flooded","Dry")))
+plot_dat_ind<-dat_cor%>%
+  filter(id=="21216806-DSBlackptRd"& !is.na(NDWImcf_ps)& satellite_date>"2024-08-30"&satellite_date<"2024-10-03")%>%
+  mutate(flood_flag=as.factor(ifelse(NDWImcf_ps > -0.6,"Flooded","Dry")))
+p1<-ggplot()+
+  geom_line(data= plot_dat_log,aes(x=datetime,surf_depth))+
+  labs(y="Surface water depth (m)", x="Date")+
+  theme_bw()+
+  xlim(ymd_hms(c("2024-08-30 00:00:00","2024-10-03 00:00:00")))+
+  geom_hline(yintercept = 0, color="red")
+p2<-ggplot()+
+  geom_point(data= plot_dat_ind,aes(x=datetime,NDWImcf_ps,color=flood_flag))+
+  labs(x="Date",color="Flooded?", y="Water indicator (NDWI)")+
+  theme_bw()+
+  geom_hline(yintercept = -0.6, color="red")+
+  xlim(ymd_hms(c("2024-08-30 00:00:00","2024-10-03 00:00:00")))
+p1/p2
+ggsave(filename = paste0(Dir,"/Results/Figures/DSBlackptrd_NDWImcfps_timeseries_comparison.jpeg"), width = 7, height=7, dpi = "retina")
+#p1
+#ggsave(filename = paste0(Dir,"/Results/Figures/DSBlackptrd_NDWImcfps_timeseries_comparison1.jpeg"), width = 6, height=6, dpi = "retina")
+#p2
+#ggsave(filename = paste0(Dir,"/Results/Figures/DSBlackptrd_NDWImcfps_timeseries_comparison2.jpeg"), width = 6, height=6, dpi = "retina")
+
+
+#scatter plot spectral data + logger data to visualize correlation.
+dat_cor2<-dat_cor%>%mutate(site=case_when(
+    grepl("urface",id)~"ATT",
+    grepl("6|7",id)~"Scarb",
+    grepl("trib",id)~"SMM"
+  ))%>%
+  dplyr::select(-contains("ps"))
+ggplot(pivot_longer(dat_cor2, contains(c("WI","TC","NDVI","FLATS","VV","VH")), names_to = "wi", values_to="value"),aes(x=value,y=surf_depth))+
+  geom_point(aes(color=site))+
+  geom_smooth(method = "lm",se=F,aes(color=site))+
+  #geom_smooth(method = "lm",se=T, color="black")+
+  theme_bw()+
+  facet_wrap(~wi,scales="free")
+ggsave(filename = paste0(Dir,"/Results/Figures/Data_exploration/surf_depth_and_WI_Corr.jpeg"), width = 8, height=6, dpi = "retina")
+
+#print correlation
+summarise(dat_cor, across(contains(c("WI","TC","NDVI","FLATS","VV","VH")), ~ cor(surf_depth, ., use="complete.obs")))
+  # FLATS and TCWet are negatively correlated... NDVI and NDWI mcfeeters are the best
+  # expect lower correlation when water depth is negative/subsurface because it won't show up in the imagery- depends on what the ground cover is.
+```
+
+
+Summarize logger flood patterns over monthly time windows to mimic the time a nest is active (~28 days).
+
+```{r}
+# a) format the data
+#------------------
+logger_flooding_intervals<-logger_flooding5%>%
+  group_by(id)%>%
+      # a. count each flood event per logger and label (flood event is a continuous water level period above 0- surface elevation)
+  mutate(flood_id= cumsum(inund & !lag(inund, default=F)),
+         flood_id=ifelse(inund==0,0,flood_id))%>%
+      # b. number sequential months from the start of data collection for each logger 
+  mutate(
+    days_since_start = as.integer(difftime(datetime, min(datetime), units = "days")),
+    month_id = (days_since_start %/% 30) + 1,
+    log_month_id=paste(id,month_id,sep = "_")
+  )%>%
+      # c. list the start and end dates for the time windows we are calculating flooding within (months)
+  mutate(
+    month_start= min(datetime) + ((month_id-1) * days(30)),
+    month_end = (min(datetime) + ((month_id-1) * days(30))) + days(29),
+    month_int = interval(month_start, month_end),
+      #number of possible 15 minute observation periods within the time windows
+    month_obs=as.numeric(int_length(month_int) / (15 * 60)) #number of seconds in 15 minutes
+    )%>%
+  ungroup()%>%
+      # d. calculate the max flood depth per flood event
+  group_by(id, flood_id)%>%
+          # if there was a flood calculate max depth, otherwise depth is 0 (no flood)
+  mutate(fld_max=ifelse(flood_id>0, max(surf_depth),0))%>%
+  ungroup()
+
+# b) summarize the frequency, intensity (average depth of floods), and severity (freq & intensity- sum the peak depths of all floods) for each period
+#------------------------------
+logger_flooding_months<-logger_flooding_intervals%>%
+  arrange(id,datetime)%>%
+  group_by(id,month_id,log_month_id,month_end)%>%
+  # remove any logger months with observations for less than a month
+  mutate(flag=ifelse(
+    (month_id==1&max(days_since_start)<(29))|(month_id==2&max(days_since_start)<(30+29))|(month_id==3&max(days_since_start)<(60+29))|(month_id==4&max(days_since_start)<(90+29)),
+    1,0))%>%
+  filter(flag!=1)%>%
+  # calculate flood pattern metrics based on Bayard and Elphick (max depth during observed period, freq of flood events)
+    # don't standardize by number of observations- they are the same and floods with longer durations take up multiple observations
+  summarize(conf=n()/max(month_obs),
+            fld_sev=sum(unique(fld_max), na.rm=T),
+            fld_freq=max(flood_id,na.rm=T),
+            fld_intense=mean(fld_max, na.rm=T))%>%
+  ungroup()%>% #no need to make relative, we want to be able to predict the actual flood conditions at sites 
+  dplyr::select(-conf)%>%
+  rename(date=month_end)%>%
+  dplyr::mutate(date=as.Date(date))%>%
+  dplyr::select(id=log_month_id, date, contains("fld"))
+
+test<-logger_flooding_intervals%>%
+  filter(id%in%c("Surface_1","Surface_4"))
+```
+
+
+
+# 2b. Nest data
+
+Calculate flood risk measures at nests.
+
+First, gather information about nest fates. The SHARP nest fate protocol defines criteria for classifying categorical nest fates, the factor that determined the "completion" of the nest, and quantitative fates, information about the factors that determined the fates of each individual in the nest (Elphick and Field, 2013). Since our spectral hypotheses focus on flood severity at a nest location, we will select nests that were categorized as successful at fledging at least one young or failed due to flooding, i.e., experienced a flooding event resulting in all remaining individuals in the nest to be lost, to remove noise from any other processes influencing reproductive success such as predation.
+
+Including other nest fates such as depredation to distinguish all nest locations that experienced reproductive failure or all locations without flooding failure may introduce noise into relationships focused on flood risk. For instance, it is possible nests that were predated were simply lost before they could experience a fatal flood event, so considering them free of flood risk would be inaccurate. It is also inaccurate to consider all predated and flooded nests with equal flood risk. 
+
+From the successful and flood-failed nests, we will consider two nest fate responses. The categorical nest fate, success or failure due to flooding, will be used to distinguish the probability of flood-failure and quantitative nest fate, proportion of individuals in the nest lost to flooding, will be used to distinguish the severity of this flood risk to nesting success (a continuous measure of fitness loss due to flooding).
+```{r}
+# a) get dates of completion for each nest
+nest_dates<-read.csv(paste0(Dir,"/Inputs/Nests/Nest_Monitoring_Feb25.csv"))%>%
+  filter(Visit.Date!="")%>%
+  rename(id=SHARP.Nest)%>%
+  arrange(id,Visit.Date)%>%
+  #first remove duplicate statuses
+  group_by(id,Status)%>%
+  summarise(date=first(Visit.Date))%>%
+  ungroup()%>%
+  #then select the date of the last nest status change 
+  group_by(id)%>%
+  summarise(date=last(date))%>%
+  ungroup()
+
+# b) get total eggs observed at the nest (maxeggs) and calc flood risk variables
+nest_fates<-read.csv(paste0(Dir,"/Inputs/Nests/NestFates_2001-2024.csv"),na.strings=c("","NOT REC","NA"))%>%
+  distinct(SHARPNestID,.keep_all = T)%>%
+  #select and format variables
+  dplyr::select("id"="SHARPNestID","UltimateNestFate",
+                "maxeggs"="MaxNumEggs","NumFledged",
+                "NumEggsFloodedInNest","NumEggsFloodedFromNest","NumEggsFloodedMissing",
+                "NumChicksFlooded","NumChicksFloodedMissing",
+                "NumEggsDepredated", "NumEggsDepredatedMissing","NumChicksDepredated","NumChicksDepredatedMissing")%>%
+  mutate(across(c("NumEggsFloodedInNest","NumEggsFloodedFromNest","NumEggsFloodedMissing",
+                  "NumChicksFlooded","NumChicksFloodedMissing","maxeggs","NumFledged",
+                  "NumEggsDepredated", "NumEggsDepredatedMissing","NumChicksDepredated","NumChicksDepredatedMissing"),
+                as.numeric))%>%
+  # Add nest identifying columns
+  mutate(nest_year=as.numeric(paste0("20",substr(id,start=3,stop=4))),
+         #add site names
+         site=substr(id,start=1,stop=2),
+         #add nest number
+         nest_num=as.numeric(substr(id,(nchar(id)-2),nchar(id))))%>%
+  # Format fate response variables
+  rowwise()%>%
+  # 1. proportion nestlings lost to flooding
+  mutate(flooded_n=sum(c(NumEggsFloodedInNest,NumEggsFloodedFromNest,NumEggsFloodedMissing,
+                            NumChicksFlooded,NumChicksFloodedMissing),na.rm = T),
+         dry_n=maxeggs-flooded_n,
+         flooded_prop=round(flooded_n/maxeggs,2),
+         # 2. Probability nest failed/was successful in general
+         fate=case_when(
+           UltimateNestFate%in%c("FLEDGED")~1,
+           UltimateNestFate%in%c("DEPREDATED","FLOODED","FLOODED/DEPREDATED","NEVER HAD EGGS","NEVER HAD","FAIL UNKNOWN")~0,
+           TRUE~NA),
+         # 3. Probability nest failed due to flooding
+         flooded_fate=ifelse(UltimateNestFate%in%c("FLOODED","FLOODED/DEPREDATED"),1,0),
+          # if the cause of failure is unknown, don't know what happened to the last eggs- cant say it was/was not flooded
+         flooded_fate=ifelse(UltimateNestFate=="FAIL UNKNOWN", NA, flooded_fate),
+         flooded_prop=ifelse(UltimateNestFate=="FAIL UNKNOWN", NA, flooded_prop))%>%
+  ungroup()%>%
+  dplyr::select(id, maxeggs, nest_year, site, nest_num, flooded_prop, flooded_n, dry_n, fate, flooded_fate)%>%
+   #remove nests with NA for ultimate nest fate- dont know what happened to the last eggs
+  filter(!is.na(fate))
+#set Inf, Nan, and higher than 1 proportion flooded values- data errors (flooded eggs greater than total reported eggs)
+nest_fates$flooded_prop[(is.nan(nest_fates$flooded_prop)|nest_fates$flooded_prop>1|nest_fates$flooded_prop=="Inf")]<-NA
+nest_fates$flooded_n[(is.nan(nest_fates$flooded_prop)|nest_fates$flooded_prop>1|nest_fates$flooded_prop=="Inf")]<-NA
+nest_fates$dry_n[(is.nan(nest_fates$flooded_prop)|nest_fates$flooded_prop>1|nest_fates$flooded_prop=="Inf")]<-NA
+
+
+# c) get lat and long from cleaned nest location data
+nest_locations<-st_read(paste0(Dir,"/Inputs/Nests/nest_locations_01_29_25.shp"))%>%
+    dplyr::mutate(latitude = sf::st_coordinates(.)[,2],
+                  longitude = sf::st_coordinates(.)[,1])%>%
+  filter(mssng_l_!=1&mssng_c!=1&ot_bnds!=1,wrng_st!=1&iso_rec!=1)%>%
+    dplyr::select(id,latitude,longitude,Species)
+
+
+# d) join all nest information
+nest_dat<-left_join(st_drop_geometry(nest_locations), nest_fates, by="id")%>%
+  left_join(nest_dates,by="id")%>%
+    #filter for SALS
+  filter(Species=="SALS")%>%
+  dplyr::select(-Species)
+# number of SALS nests 3586
+nrow(nest_dat)
+
+nest_dat<-nest_dat%>%
+  filter(!is.na(fate))
+#number of SALS nests with fate data (lost 505 records)
+nrow(nest_dat)
+
+nest_dat<-nest_dat%>%
+  mutate(date=mdy(gsub("/","_",date)))%>%
+  filter(!is.na(date))
+#number with visit dates (lost 2 records), total 3106
+nrow(nest_dat)
+
+#number with flooded fate information 2708 (lost about 500 more records)
+nrow(nest_dat%>%
+  filter(!is.na(flooded_fate)))
+
+```
+
+
+## 2c. Summarize the water indicators into remotely sensed flood severity for each nest and logger-month
+1. What remote sensing indicators and thresholds best correlate with flood severity captured by loggers? 
+  -test correlation for different time windows, thresholds, and indicators
+2. Of the most correlated indicators (r>0.5) which best predict flood risk to nests (RMSE<=0.25)?
+  -test RMSE for best indicator/threshold combos and different time windows
+
+Test summarize RS flooding at different time window lengths. 
+Is there is a sweet spot that is long enough to get enough cloud free pixels but short enough to capture real-time flood patterns?
+Is it easier to detect flooding earlier in the season before vegetation has grown in? (April-May)
+
+### First temporally align ground and remote sensing data so that remote sensing observations fall into all the time windows we are testing
+
+```{r}
+Align.RS.and.Ground<-function(ground_dat, rs_dat, logger=NULL){
+# 1) get all the different time windows to summarize within for each location
+#---------------------------------------------------------------------------------
+g_date <- as.Date(ground_dat$date)
+g_id <- ground_dat$id
+
+intervals<-map2(g_date,g_id, function(x,y){
+  # first get intervals increasing from 1 week to 2 months from the end date of the flood severity period/date of nest completion (increasing by week increments)
+  df1<-data.frame(start = seq(from= x-weeks(1), to= x-weeks(13), by ="-1 week"))%>%
+                 mutate(end = x,
+                        n_weeks=1:13)%>%
+    mutate(id=y)
+  
+  # then get an interval that includes the entire growing season
+  df2<-data.frame(start = update(x, month = 4, day = 1))%>%
+                 mutate(end = update(x, month = 10, day = 31),
+                        n_weeks=15)%>%#assign the highest n_weeks count so we know it plots last when comparing time window performance
+    mutate(id=y)
+  
+  df3<-rbind(df1,df2)
+  
+  # if the 2 month periods do not encompass early spring (April) add a period between April and May
+    # test if flood patterns are easier to detect before vegetation grows in and after ice has cleared
+    # assume that flood patterns aren't changing much within a year
+  if(month(df1[nrow(df1),]$start)>4|(month(df1[nrow(df1),]$start)==4 & day(df1[nrow(df1),]$start)>=28)){# if 2 months out is later than april or later than the end of april 
+  df4<-data.frame(start = update(x, month = 4, day = 1))%>%
+                 mutate(end = start + days(60),
+                        n_weeks=14)%>%#assign the early spring period a high n_weeks count so we know it plots second to last when comparing time window performance
+    mutate(id=y)
+  return(rbind(df3,df4))
+  }else{
+    return(df3)
+  }
+}
+)
+
+#remove any time windows before april to avoid signals from ice and snow (applies to early nests observed in May)
+intervals<-do.call('rbind', intervals)%>%
+  mutate(interval=interval(start,end))%>%
+  filter(month(start)>=4)%>%
+  dplyr::select(-start,-end)
+
+
+# 2) join RS data to all time intervals/ids
+if(logger==F){
+dat_aligned<-ground_dat%>%
+  left_join(intervals,by="id")%>%
+  left_join(dplyr::select(rs_dat,-contains(c("datetime","site"))),by=c("id"))%>%
+  filter(satellite_date %within% interval)%>%
+  ungroup()
+}else{ #if logger data, extract the id of the logger without the month to join to the rs data
+  dat_aligned<-ground_dat%>%
+    mutate(id2=str_extract(id, "^(.*)(?=_[^_]*$)"))%>%
+  left_join(intervals,by="id")%>%
+  left_join(dplyr::select(rs_dat,-contains(c("datetime","site"))),by=c("id2"="id"))%>%
+    dplyr::select(-id2)%>%
+  filter(satellite_date %within% interval)%>%
+  ungroup()
+}
+
+return(dat_aligned)
+}
+
+
+
+# Then align index values and flood measures
+log_dat_aligned<-Align.RS.and.Ground(logger_flooding_months, logger_all_inds, logger=T)
+
+sals_dat_aligned<-Align.RS.and.Ground(nest_dat, sals_all_inds, logger=F)
+```
+
+
+### Then summarize remotely sensed flood patterns in each time window using different thresholds
+Evaluate which remote sensing indicators and thresholds best correlate with logger flood severity and nest flood risk
+compile each RS flood metric, threshold, and time window combination into unique variables to be tested in predictive models.
+
+
+*** summing negative values to get severity will make more negative values- rescale 0-1?
+
+```{r}
+
+Summarise.WIs<-function(aligned_dat,rs_inds){
+# summarize the RS water indicators into flood metrics based on different thresholds
+# evaluate the different thresholds and time windows by calculating correlation with logger flood metrics
+
+  # A) break each WI into 10 intervals that span the range of values (max wi - min wi)/10
+wis<-aligned_dat%>%dplyr::select(contains(c("WI","TC","NDVI","FLATS","VH")))
+#breaks<-map(wis,function(x){seq(min(x,na.rm=T), max(x,na.rm=T), length.out = 11)[-c(1,11)]}) #even breaks
+breaks <- map(wis,function(x){quantile(x, probs = seq(0, 1, length.out = 11), na.rm = TRUE)[-c(1,11)]}) #breaks with equal amounts of observations
+
+
+  # B) loop through and evaluate the different thresholds *** should we test different thresholds for different marshes?
+#place to store flood pattern summaries for different time windows and thresholds
+WI_sum_thresh_list<-list()
+#place to store correlation for each threshold and each flood metric
+eval_list_intense<-list() 
+eval_list_freq<-list()
+eval_list_sev<-list()
+
+for(i in 1:length(breaks[[1]])){
+  #create flood severity metrics based on RS water indicators
+
+WI_sum<-aligned_dat%>%
+  arrange(id,n_weeks,satellite_date)%>%
+  group_by(id,n_weeks,interval)%>%
+  #zero-out any values below the threshold so that they are not counted towards flood severity measures
+  mutate(FLATS=ifelse(FLATS>=breaks[["FLATS"]][i],abs(breaks[["FLATS"]][i]-FLATS),0),
+         NDWIxu=ifelse(NDWIxu>=breaks[["NDWIxu"]][i],abs(breaks[["NDWIxu"]][i]-NDWIxu),0),
+         NDWImcf=ifelse(NDWImcf>=breaks[["NDWImcf"]][i],abs(breaks[["NDWImcf"]][i]-NDWImcf),0),
+         NDWImcf_ps=ifelse(NDWImcf_ps>=breaks[["NDWImcf_ps"]][i],abs(breaks[["NDWImcf_ps"]][i]-NDWImcf_ps),0),
+         NDVI=ifelse(NDVI>=breaks[["NDVI"]][i],abs(breaks[["NDVI"]][i]-NDVI),0),
+         TCWet=ifelse(TCWet>=breaks[["TCWet"]][i],abs(breaks[["TCWet"]][i]-TCWet),0),
+         NDVI_ps=ifelse(NDVI_ps>=breaks[["NDVI_ps"]][i],abs(breaks[["NDVI_ps"]][i]-NDVI_ps),0),
+         WIfisher=ifelse(WIfisher>=breaks[["WIfisher"]][i],abs(breaks[["WIfisher"]][i]-WIfisher),0),
+         VH=ifelse(VH>=breaks[["VH"]][i],abs(breaks[["VH"]][i]-VH),0))%>%
+  #How do we estimate flooding measures with sparse time series data??
+    # calculate the proportion of time intervals (15 min) sampled within each time window to use as certainty weights
+    # for frequency calculcate as number of flooded pixels/total cloud free pixels
+    # for severity and intensity, calc as total sum above the threshold and max distance from threshold to avoid negative numbers
+  mutate(conf=n()/as.numeric(int_length(interval) / (15 * 60)), #number of seconds in 15 minutes
+            across(contains(c("WI","TC","NDVI","FLATS","VH")),
+                   .fns=list(
+                     fld_sev= ~ ifelse(all(is.na(.x)), NA, sum(.x, na.rm=T)),
+                     fld_sev_n= ~ sum(!is.na(.x)),
+                     fld_intense= ~ ifelse(all(is.na(.)), NA, round(max(.x, na.rm=T),7)),
+                     fld_freq = ~ ifelse(all(is.na(.)), NA, ifelse(sum(.x, na.rm=T)==0, 0, round(sum(.x!=0, na.rm=T)/sum(!is.na(.x)),3))))))%>%
+  ungroup()
+
+# apply the normalizing function to flood severity metrics
+# get the clear pixel counts
+sev_n_cols<-unlist(lapply(names(aligned_dat%>%dplyr::select(contains(c("WI","TC","NDVI","FLATS","VH")))),function(x){
+  paste0(x,"_fld_sev_n")
+}))
+# get the flood severity columns
+sev_cols<-unlist(lapply(names(aligned_dat%>%dplyr::select(contains(c("WI","TC","NDVI","FLATS","VH")))),function(x){
+  paste0(x,"_fld_sev")
+}))
+# get the max value across the study region for each RS flood indicator
+maxs<-unlist(rs_inds%>%
+  dplyr::select(contains(c("WI","TC","NDVI","FLATS","VH")))%>%
+  summarise(across(everything(),max,na.rm=T)))
+maxs<-abs(unlist(map(breaks,function(x){x[i]}))-maxs)
+# get the max possible severity by multiplying the number of clear pixels by the max flood indicator
+normalizing<-as.data.frame(map2(WI_sum[,sev_n_cols],maxs, function(x,y){
+  x*y
+}
+))
+
+# divide each flood severity measure by the max possible severity for its clear pixels
+WI_sum[,sev_cols]<-WI_sum[,sev_cols]/normalizing
+
+# do some additional formatting
+WI_sum<-WI_sum%>%
+  group_by(id,n_weeks,interval)%>%
+  dplyr::select(-FLATS)%>%
+  summarise_at(vars(contains(c("fld","dry","flooded","fate", "site","nest","egg","lat","long","conf"))), first)%>%
+  ungroup()%>%
+  dplyr::select(-contains(c("sev_n")))
+  
+
+WI_sum_thresh_list[[i]]<-WI_sum%>%
+  mutate(thresh_NDWImcf=breaks[["NDWImcf"]][i],
+         thresh_NDWIxu=breaks[["NDWIxu"]][i],
+         thresh_NDVI=breaks[["NDVI"]][i],
+         thresh_FLATS=breaks[["FLATS"]][i],
+         thresh_WIfisher=breaks[["WIfisher"]][i],
+         thresh_TCWet=breaks[["TCWet"]][i],
+         thresh_NDWImcf_ps=breaks[["NDWImcf_ps"]][i],
+         thresh_NDVI_ps=breaks[["NDVI_ps"]][i],
+         thresh_VH=breaks[["VH"]][i])
+
+#quantify correlation and RSME between logger and RS flood severity for each threshold
+if("fld_intense"%in%names(WI_sum)){#if logger data response
+eval_list_intense[[i]]<-summarise(group_by(WI_sum,n_weeks), across(contains(c("WI","TC","NDVI","FLATS","VH"))&ends_with("intense"), 
+                               ~ ifelse(all(is.na(.)), NA, cor(fld_intense, ., use='complete.obs'))))
+}else{ #if nest data response
+  eval_list_intense[[i]]<-summarise(group_by(WI_sum,n_weeks), across(contains(c("WI","TC","NDVI","FLATS","VH"))&ends_with("intense"), 
+                               ~ ifelse(all(is.na(.)), NA, cor(flooded_prop, ., use='complete.obs'))))
+}
+eval_list_intense[[i]]<-eval_list_intense[[i]]%>%
+  pivot_longer(contains("intense"),names_to = c("WI","Flood_Metric"),names_sep = "_fld_",values_to = "Correlation")%>%
+  mutate(thresh=case_when(
+    WI=="NDWImcf"~breaks[["NDWImcf"]][i],
+    WI=="NDWIxu"~breaks[["NDWIxu"]][i],
+    WI=="NDVI"~breaks[["NDVI"]][i],
+    WI=="FLATS"~breaks[["FLATS"]][i],
+    WI=="WIfisher"~breaks[["WIfisher"]][i],
+    WI=="TCWet"~breaks[["TCWet"]][i],
+    WI=="NDWImcf_ps"~breaks[["NDWImcf_ps"]][i],
+    WI=="NDVI_ps"~breaks[["NDVI_ps"]][i],
+    WI=="VH"~breaks[["VH"]][i]))
+
+if("fld_sev"%in%names(WI_sum)){#if logger data response
+eval_list_sev[[i]]<-summarise(group_by(WI_sum,n_weeks), across(contains(c("WI","TC","NDVI","FLATS","VH"))&ends_with("sev"), 
+                               ~ ifelse(all(is.na(.)), NA, cor(fld_intense, ., use='complete.obs'))))
+}else{ #if nest data response
+  eval_list_sev[[i]]<-summarise(group_by(WI_sum,n_weeks), across(contains(c("WI","TC","NDVI","FLATS","VH"))&ends_with("sev"), 
+                               ~ ifelse(all(is.na(.)), NA, cor(flooded_prop, ., use='complete.obs'))))
+}
+eval_list_sev[[i]]<-eval_list_sev[[i]]%>%
+  pivot_longer(contains("sev"),names_to = c("WI","Flood_Metric"),names_sep = "_fld_",values_to = "Correlation")%>%
+  mutate(thresh=case_when(
+    WI=="NDWImcf"~breaks[["NDWImcf"]][i],
+    WI=="NDWIxu"~breaks[["NDWIxu"]][i],
+    WI=="NDVI"~breaks[["NDVI"]][i],
+    WI=="FLATS"~breaks[["FLATS"]][i],
+    WI=="WIfisher"~breaks[["WIfisher"]][i],
+    WI=="TCWet"~breaks[["TCWet"]][i],
+    WI=="NDWImcf_ps"~breaks[["NDWImcf_ps"]][i],
+    WI=="NDVI_ps"~breaks[["NDVI_ps"]][i],
+    WI=="VH"~breaks[["VH"]][i]))
+
+if("fld_freq"%in%names(WI_sum)){#if logger data response
+eval_list_freq[[i]]<-summarise(group_by(WI_sum,n_weeks), across(contains(c("WI","TC","NDVI","FLATS","VH"))&ends_with("freq"), 
+                               ~ ifelse(all(is.na(.)), NA, cor(fld_intense, ., use='complete.obs'))))
+}else{ #if nest data response
+  eval_list_freq[[i]]<-summarise(group_by(WI_sum,n_weeks), across(contains(c("WI","TC","NDVI","FLATS","VH"))&ends_with("freq"), 
+                               ~ ifelse(all(is.na(.)), NA, cor(flooded_prop, ., use='complete.obs'))))
+}
+eval_list_freq[[i]]<-eval_list_freq[[i]]%>%
+  pivot_longer(contains("freq"),names_to = c("WI","Flood_Metric"),names_sep = "_fld_",values_to = "Correlation")%>%
+  mutate(thresh=case_when(
+    WI=="NDWImcf"~breaks[["NDWImcf"]][i],
+    WI=="NDWIxu"~breaks[["NDWIxu"]][i],
+    WI=="NDVI"~breaks[["NDVI"]][i],
+    WI=="FLATS"~breaks[["FLATS"]][i],
+    WI=="WIfisher"~breaks[["WIfisher"]][i],
+    WI=="TCWet"~breaks[["TCWet"]][i],
+    WI=="NDWImcf_ps"~breaks[["NDWImcf_ps"]][i],
+    WI=="NDVI_ps"~breaks[["NDVI_ps"]][i],
+    WI=="VH"~breaks[["VH"]][i]))
+
+}
+
+return(list(WI_sum_thresh_list=WI_sum_thresh_list,eval_list_freq=eval_list_freq,eval_list_intense=eval_list_intense,eval_list_sev=eval_list_sev))
+}
+
+
+#optimize thresholds and windows by marsh
+thresh_window_select_log_list<-list() 
+WI_sum_window_thresh_log_list <- list()
+eval_log_list<-list() 
+id_conditions<-c("Surface","trib","6")
+for(i in 1:length(id_conditions)){
+logger_summarised<-Summarise.WIs(filter(log_dat_aligned,grepl(id_conditions[i],id)), filter(logger_all_inds,grepl(id_conditions[i],id)))
+WI_sum_window_thresh_log_list[[i]]<-do.call('rbind',logger_summarised$WI_sum_thresh_list)
+eval_freq_log<-do.call('rbind', logger_summarised$eval_list_freq)
+eval_sev_log<-do.call('rbind', logger_summarised$eval_list_sev)
+eval_intense_log<-do.call('rbind', logger_summarised$eval_list_intense)
+eval_log_list[[i]]<-rbind(eval_intense_log,eval_sev_log,eval_freq_log)%>%
+  mutate(thresh=round(thresh,7))
+
+thresh_window_select_log_list[[i]]<-eval_log_list[[i]]%>%
+  group_by(WI, Flood_Metric)%>%
+  mutate(max_cor=max(Correlation,na.rm=T))%>%
+  filter(Correlation==max_cor)%>%
+  filter(thresh==min(thresh,na.rm=T))%>%
+  mutate(site=id_conditions[i])%>%
+  dplyr::select(-Correlation,-max_cor)
+}
+
+names(eval_log_list)<-id_conditions
+thresh_window_select_log_indiv<-do.call('rbind',thresh_window_select_log_list)
+WI_sum_window_thresh_log_indiv<-do.call('rbind', WI_sum_window_thresh_log_list)
+
+#optimize over all marshes
+logger_summarised<-Summarise.WIs(log_dat_aligned, logger_all_inds)
+
+WI_sum_window_thresh_log<-do.call('rbind',logger_summarised$WI_sum_thresh_list)
+
+eval_freq_log<-do.call('rbind', logger_summarised$eval_list_freq)
+eval_sev_log<-do.call('rbind', logger_summarised$eval_list_sev)
+eval_intense_log<-do.call('rbind', logger_summarised$eval_list_intense)
+eval_log<-rbind(eval_intense_log,eval_sev_log,eval_freq_log)%>%
+  mutate(thresh=round(thresh,7))
+
+thresh_window_select_log<-eval_log%>%
+  group_by(WI, Flood_Metric)%>%
+  mutate(max_cor=max(Correlation,na.rm=T))%>%
+  filter(Correlation==max_cor)%>%
+  filter(thresh==min(thresh,na.rm=T))%>%
+  dplyr::select(-Correlation,-max_cor)
+
+
+# optimize over individual sites
+thresh_window_select_sals_list<-list() 
+WI_sum_window_thresh_sals_list <- list()
+eval_sals_list<-list() 
+for(i in 1:length(unique(sals_dat_aligned$site))){
+sals_summarised<-Summarise.WIs(sals_dat_aligned[sals_dat_aligned$site==unique(sals_dat_aligned$site)[i],], sals_all_inds[sals_all_inds$site==unique(sals_dat_aligned$site)[i],])
+WI_sum_window_thresh_sals_list[[i]]<-do.call('rbind',sals_summarised$WI_sum_thresh_list)
+eval_freq_sals<-do.call('rbind', sals_summarised$eval_list_freq)
+eval_sev_sals<-do.call('rbind', sals_summarised$eval_list_sev)
+eval_intense_sals<-do.call('rbind', sals_summarised$eval_list_intense)
+eval_sals_list[[i]]<-rbind(eval_intense_sals,eval_sev_sals,eval_freq_sals)%>%
+  mutate(thresh=round(thresh,7))
+
+thresh_window_select_sals_list[[i]]<-eval_sals_list[[i]]%>%
+  group_by(WI, Flood_Metric)%>%
+  mutate(max_cor=max(Correlation,na.rm=T))%>%
+  filter(Correlation==max_cor)%>%
+  filter(thresh==min(thresh,na.rm=T))%>%
+  mutate(site=unique(sals_dat_aligned$site)[i])%>%
+  dplyr::select(-Correlation,-max_cor)
+}
+names(eval_sals_list)<-unique(sals_dat_aligned$site)
+thresh_window_select_sals_indiv<-do.call('rbind',thresh_window_select_sals_list)
+WI_sum_window_thresh_sals_indiv<-do.call('rbind', WI_sum_window_thresh_sals_list)
+
+
+#optimize over all sites
+sals_summarised<-Summarise.WIs(sals_dat_aligned, sals_all_inds)
+
+WI_sum_window_thresh_sals<-do.call('rbind',sals_summarised$WI_sum_thresh_list)
+
+eval_freq_sals<-do.call('rbind', sals_summarised$eval_list_freq)
+eval_sev_sals<-do.call('rbind', sals_summarised$eval_list_sev)
+eval_intense_sals<-do.call('rbind', sals_summarised$eval_list_intense)
+eval_sals<-rbind(eval_intense_sals,eval_sev_sals,eval_freq_sals)%>%
+  mutate(thresh=round(thresh,7))
+
+thresh_window_select_sals<-eval_sals%>%
+  group_by(WI, Flood_Metric)%>%
+  mutate(max_cor=max(Correlation,na.rm=T))%>%
+  filter(Correlation==max_cor)%>%
+  filter(thresh==min(thresh,na.rm=T))%>%
+  dplyr::select(-Correlation,-max_cor)
+
+
+
+
+p1<-ggplot(eval_log_list[["trib"]]%>%filter(Flood_Metric=="intense"), aes(x=as.factor(thresh), y= n_weeks, fill = Correlation))+
+  geom_tile() +
+  scale_fill_gradient2(low="blue",mid="white",high="red", limits=c(-1,1)) +
+  theme_minimal() +
+  facet_wrap("WI", scales="free", ncol=1)+
+  labs(title="Intensity (max index)", x="Threshold", y="Number of weeks in time window")
+p2<-ggplot(eval_log_list[["trib"]]%>%filter(Flood_Metric=="sev"), aes(x=as.factor(thresh), y= n_weeks, fill = Correlation))+
+  geom_tile() +
+  scale_fill_gradient2(low="blue",mid="white",high="red", limits=c(-1,1)) +
+  theme_minimal() +
+  facet_wrap("WI", scales="free", ncol=1)+
+  labs(title="Severity (sum index above threshold)", x="Threshold", y="Number of weeks in time window")
+p3<-ggplot(eval_log_list[["trib"]]%>%filter(Flood_Metric=="freq"), aes(x=as.factor(thresh), y= n_weeks, fill = Correlation))+
+  geom_tile() +
+  scale_fill_gradient2(low="blue",mid="white",high="red", limits=c(-1,1)) +
+  theme_minimal() +
+  facet_wrap("WI", scales="free", ncol=1)+
+  labs(title="Frequency (count index above threshold)", x="Threshold", y="Number of weeks in time window")
+
+(p1+p2+p3)+plot_layout(guides="collect")
+ggsave(filename = paste0(Dir,"/Results/Figures/Optimal_Thresholds_Windows/loggers_smm.jpeg"), width = 20, height=12, dpi = "retina")
+
+p4<-ggplot(eval_sals%>%filter(Flood_Metric=="intense"), aes(x=as.factor(thresh), y= n_weeks, fill = Correlation))+
+  geom_tile() +
+  scale_fill_gradient2(low="blue",mid="white",high="red", limits=c(-1,1)) +
+  theme_minimal() +
+  facet_wrap("WI", scales="free", ncol=1)+
+  labs(title="Intensity (max index)", x="Threshold", y="Number of weeks in time window")
+
+p5<-ggplot(eval_sals%>%filter(Flood_Metric=="sev"), aes(x=as.factor(thresh), y= n_weeks, fill = Correlation))+
+  geom_tile() +
+  scale_fill_gradient2(low="blue",mid="white",high="red", limits=c(-1,1)) +
+  theme_minimal() +
+  facet_wrap("WI", scales="free", ncol=1)+
+  labs(title="Severity (sum index above threshold)", x="Threshold", y="Number of weeks in time window")
+
+p6<-ggplot(eval_sals%>%filter(Flood_Metric=="freq"), aes(x=as.factor(thresh), y= n_weeks, fill = Correlation))+
+  geom_tile() +
+  scale_fill_gradient2(low="blue",mid="white",high="red", limits=c(-1,1)) +
+  theme_minimal() +
+  facet_wrap("WI", scales="free", ncol=1)+
+  labs(title="Frequency (count index above threshold)", x="Threshold", y="Number of weeks in time window")
+
+(p4+p5+p6)+plot_layout(guides="collect")
+ggsave(filename = paste0(Dir,"/Results/Figures/Optimal_Thresholds_Windows/sals_AT.jpeg"), width = 20, height=12, dpi = "retina")
+
+
+
+thresh_window_select_sals_indiv<-do.call('rbind',thresh_window_select_sals_list)
+WI_sum_window_thresh_sals_indiv<-do.call('rbind', WI_sum_window_thresh_sals_list)
+
+# write aligned ground-RS flood patterns to file
+write.csv(WI_sum_window_thresh_log, paste0(Dir,"/Outputs/Aligned_Flood_Patterns/log_WI_aligned_overall_thresh.csv"),row.names = F)
+write.csv(WI_sum_window_thresh_log_indiv, paste0(Dir,"/Outputs/Aligned_Flood_Patterns/log_WI_aligned_indiv_thresh.csv"),row.names = F)
+write.csv(thresh_window_select_log, paste0(Dir,"/Outputs/Optimal_Thresholds_Windows/log_all_sites_optimal_windows_thresh.csv"),row.names = F)
+write.csv(thresh_window_select_log_indiv, paste0(Dir,"/Outputs/Optimal_Thresholds_Windows/log_indiv_sites_optimal_windows_thresh.csv"),row.names = F)
+
+write.csv(WI_sum_window_thresh_sals, paste0(Dir,"/Outputs/Aligned_Flood_Patterns/sals_WI_aligned_overall_thresh.csv"),row.names = F)
+write.csv(WI_sum_window_thresh_sals_indiv, paste0(Dir,"/Outputs/Aligned_Flood_Patterns/sals_WI_aligned_indiv_thresh.csv"),row.names = F)
+write.csv(thresh_window_select_sals, paste0(Dir,"/Outputs/Optimal_Thresholds_Windows/sals_all_sites_optimal_windows_thresh.csv"),row.names = F)
+write.csv(thresh_window_select_sals_indiv, paste0(Dir,"/Outputs/Optimal_Thresholds_Windows/sals_indiv_sites_optimal_windows_thresh.csv"),row.names = F)
+
+
+# site specific thresholds have better correlation
+```
+
+
+
+
+# Summarize Data Availability
+
+How many clear image dates do we have for each location's time series?
+```{r}
+sals_dat_count<-sals_dat_aligned%>%
+  group_by(id,n_weeks)%>%
+  summarise(HLS=sum(!is.na(FLATS)),
+         PS=sum(!is.na(NDVI_ps)),
+         Sent1=sum(!is.na(VH)))%>%
+  pivot_longer(c(HLS,PS,Sent1),names_to = "Sensor", values_to = "N_Pixels")%>%
+  ungroup()
+
+ggplot(dat=sals_dat_count, aes(x=as.factor(n_weeks), y = N_Pixels))+
+  geom_boxplot(aes(color=Sensor))+
+  geom_jitter(aes(color=Sensor),position=position_jitter(0.2),alpha = 0.1)+
+  theme_bw(base_size = 12)+
+  labs(x="Number of weeks in time window", y="Number of clear pixels")
+
+ggsave(filename = paste0(Dir,"/Results/Figures/clear_pixel_availability_by_sensor.jpeg"), width = 7, height=6, dpi = "retina")
+```
+
+```{r}
+sals_spectral_patterns<-SALS_hls%>%
+ mutate(year=year(satellite_date))%>%
+  group_by(site,year)%>%
+  summarise(across(c("BLUE","GREEN","RED","NIR","SWIR1","SWIR2"), 
+                   .fns=list(
+                     mean= ~ mean(.x, na.rm=T),
+                     ul= ~ mean(.x, na.rm=T)+(1.97*(sd(.x,na.rm=T)/sqrt(n()))),
+                     ll= ~ mean(.x, na.rm=T)-(1.97*(sd(.x,na.rm=T)/sqrt(n())))
+                     )
+                   )
+            )%>%
+  ungroup()
+
+band_sum<-sals_spectral_patterns%>%
+  pivot_longer(cols = contains(c("BLUE","GREEN","RED","NIR","SWIR1","SWIR2")),names_to = c("Band","Stat"),names_sep = "_",values_to = "Value")%>%
+  pivot_wider(names_from = "Stat",values_from = "Value")%>%
+  mutate(Band=factor(Band,levels=c("BLUE","GREEN","RED","NIR","SWIR1","SWIR2")))
+
+ggplot(data=band_sum,aes(x=Band,y=mean,group=site))+
+  geom_ribbon(aes(ymin=ll,ymax=ul,fill=site),alpha=0.3)+
+  geom_line(aes(color=site))+
+  theme_bw(base_size=12)+
+  labs(x="Spectral Band (Wavelength)",y="Average Surface Refectance",fill="Site",color="Site")+
+  facet_wrap(~year)
+
+
+sals_wi_patterns<-sals_all_inds%>%
+  mutate(year=year(satellite_date),
+         month=month(satellite_date))%>%
+  group_by(site,year,month)%>%
+  summarise(across(contains(c("WI","TC","NDVI","FLATS","VH")), 
+                   .fns=list(
+                     mean= ~ mean(.x, na.rm=T),
+                     ul= ~ mean(.x, na.rm=T)+(1.97*(sd(.x,na.rm=T)/sqrt(n()))),
+                     ll= ~ mean(.x, na.rm=T)-(1.97*(sd(.x,na.rm=T)/sqrt(n())))
+                     )
+                   )
+            )%>%
+  ungroup()
+sals_wi_patterns2<-sals_wi_patterns%>%
+  mutate(year_month=my(paste(month,year,sep="-")))%>%
+  filter(month!=4&month!=11&year>2017)%>%
+  #filter(year>2017)%>%
+  dplyr::select(-contains("_ps"))%>%
+  pivot_longer(cols = contains(c("WI","TC","NDVI","FLATS","VH")),names_to = c("WI","Stat"),names_sep = "_",values_to = "Value")%>%
+  pivot_wider(names_from = "Stat",values_from = "Value")
+
+ggplot(sals_wi_patterns2, aes(x=year_month, y=mean))+
+  geom_ribbon(aes(ymin=ll,ymax=ul,fill=site),alpha=0.3)+
+  geom_line(aes(color=site))+
+  theme_bw(base_size=12)+
+  labs(x="Date",y="Water Index Value",fill="Site",color="Site")+
+  facet_wrap(~WI,scales="free")
+
+ggsave(filename = paste0(Dir,"/Results/Figures/WI_overMonthsYears_nests.jpeg"), width = 10, height=7, dpi = "retina")
+
+
+flood_risk_patterns<-nest_dat%>%
+  group_by(site,nest_year)%>%
+  rename(flooded.prop=flooded_prop,flooded.fate=flooded_fate)%>%
+  summarise(across(c("flooded.prop","flooded.fate","fate"), 
+                   .fns=list(
+                     mean= ~ mean(.x, na.rm=T),
+                     ul= ~ mean(.x, na.rm=T)+(1.97*(sd(.x,na.rm=T)/sqrt(n()))),
+                     ll= ~ mean(.x, na.rm=T)-(1.97*(sd(.x,na.rm=T)/sqrt(n())))
+                     )
+                   )
+            )%>%
+  ungroup()%>%
+  filter(site%in%c("AT","HM","HO","SY")&nest_year>2017)%>%
+  pivot_longer(cols = contains(c("flooded.prop","flooded.fate","fate")),names_to = c("Flood_Risk","Stat"),names_sep = "_",values_to = "Value")%>%
+  pivot_wider(names_from = "Stat",values_from = "Value")
+  
+ggplot(flood_risk_patterns, aes(x=nest_year, y=mean))+
+  geom_ribbon(aes(ymin=ll,ymax=ul,fill=site),alpha=0.3)+
+  geom_line(aes(color=site))+
+  theme_bw(base_size=12)+
+  labs(x="Date",y="Flood Risk",fill="Site",color="Site")+
+  facet_wrap(~Flood_Risk,scales="free")
+```
+
+
+
+
